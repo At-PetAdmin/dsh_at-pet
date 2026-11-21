@@ -6,13 +6,38 @@
  * `GET /health`, `POST /event`, `POST|GET|DELETE /permission[/:id]`, and
  * `POST|GET|DELETE /question[/:id]`.
  *
- * Run with: node --test test/
+ * The stub can also require a bearer token and reject `/event` or
+ * `/permission` on demand, so the At-Pet 1.3.4-beta1 wire contract
+ * (`.scratch/atpet-v134-contract.md`) is exercised through real sockets too.
+ *
+ * Run with: node --test "test/*.test.mjs"bridge.test.mjs
  */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { after, before, beforeEach, describe, it } from 'node:test'
 
 import { DEFAULTS, apply } from '../index.js'
+
+/**
+ * Temporary credential stores; removed when the suite finishes. `os.tmpdir()`
+ * is preferred, but sandboxed hosts can deny writes there, so the test folder
+ * is the fallback.
+ */
+function makeTempRoot() {
+  for (const base of [tmpdir(), import.meta.dirname]) {
+    try {
+      return mkdtempSync(join(base, 'dsh-atpet-test-'))
+    } catch {
+      // Try the next writable base.
+    }
+  }
+  throw new Error('no writable directory for the credential store fixtures')
+}
+
+const tempRoot = makeTempRoot()
 
 // ---------------------------------------------------------------------------
 // Stub At-Pet
@@ -28,6 +53,13 @@ function createPetStub() {
     questionAnswer: '',
     failHealth: false,
     holdsPermission: false,
+    // At-Pet 1.3.4-beta1 switches; the defaults keep the legacy permissive stub.
+    requireAuth: false,
+    validTokens: new Set(),
+    // Forced response status for a route, e.g. 401 for `/event`.
+    eventStatus: null,
+    permissionStatus: null,
+    unauthorized: 0,
   }
   let nextId = 0
 
@@ -38,7 +70,12 @@ function createPetStub() {
       const text = Buffer.concat(chunks).toString('utf8')
       const body = text === '' ? undefined : JSON.parse(text)
       const url = new URL(request.url, 'http://127.0.0.1')
-      state.requests.push({ method: request.method, path: url.pathname, body })
+      state.requests.push({
+        method: request.method,
+        path: url.pathname,
+        headers: { ...request.headers },
+        body,
+      })
 
       const send = (status, json) => {
         const payload = Buffer.from(JSON.stringify(json), 'utf8')
@@ -47,16 +84,38 @@ function createPetStub() {
       }
 
       if (request.method === 'GET' && url.pathname === '/health') {
+        // /health stays public in every At-Pet release.
         if (state.failHealth) send(500, { ok: false })
+        else if (state.requireAuth) send(200, { ok: true, authenticationRequired: true })
         else send(200, { ok: true })
         return
       }
+
+      // 1.3.4+ answers every other endpoint without a valid token with 401.
+      const authorization = request.headers.authorization
+      const bearer = typeof authorization === 'string' && authorization.startsWith('Bearer ')
+        ? authorization.slice('Bearer '.length)
+        : ''
+      if (state.requireAuth && !state.validTokens.has(bearer)) {
+        state.unauthorized += 1
+        send(401, { error: 'unauthorized' })
+        return
+      }
+
       if (request.method === 'POST' && url.pathname === '/event') {
+        if (state.eventStatus !== null) {
+          send(state.eventStatus, { error: 'event rejected' })
+          return
+        }
         state.events.push(body)
         send(202, { accepted: true })
         return
       }
       if (request.method === 'POST' && url.pathname === '/permission') {
+        if (state.permissionStatus !== null) {
+          send(state.permissionStatus, { error: 'permission rejected' })
+          return
+        }
         const requestId = `perm-${++nextId}`
         state.permissions.set(requestId, { status: 'pending', body })
         send(202, { accepted: true, requestId, status: 'pending' })
@@ -144,9 +203,14 @@ function createPetStub() {
 function createContext() {
   const handlers = new Map()
   const disposers = []
+  const logs = []
+  const record = (message) => {
+    logs.push(String(message))
+  }
   return {
     handlers,
-    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    logs,
+    logger: { debug() {}, info: record, warn: record, error: record },
     on(event, handler) {
       const list = handlers.get(event) ?? []
       list.push(handler)
@@ -202,15 +266,26 @@ describe('dsh-atpet bridge', () => {
 
   after(async () => {
     await pet.close()
+    rmSync(tempRoot, { recursive: true, force: true })
   })
 
   // Let the previous test's fire-and-forget POSTs land before clearing the log.
   beforeEach(async () => {
     await flush(150)
     pet.state.events.length = 0
+    pet.state.requests.length = 0
     pet.state.permissions.clear()
     pet.state.questions.clear()
     pet.state.holdsPermission = false
+    // Undo every contract switch and environment override a test may have set.
+    pet.state.requireAuth = false
+    pet.state.validTokens.clear()
+    pet.state.eventStatus = null
+    pet.state.permissionStatus = null
+    pet.state.unauthorized = 0
+    for (const key of ['AT_PET_API_TOKEN', 'AT_PET_API_TOKEN_DEEPSEEKHARNESS', 'AT_PET_CREDENTIALS']) {
+      delete process.env[key]
+    }
   })
 
   function start(overrides = {}) {
@@ -222,6 +297,24 @@ describe('dsh-atpet bridge', () => {
   /** Events for one session only: a late POST from the previous test cannot confuse it. */
   function eventsOf(sessionId) {
     return pet.events.filter((event) => event.sessionId === sessionId)
+  }
+
+  /** Recorded requests for one path, optionally for one session's body. */
+  function requestsOf(path, sessionId) {
+    return pet.state.requests.filter((request) => request.path === path
+      && (sessionId === undefined || request.body?.sessionId === sessionId))
+  }
+
+  /** Write a client store for the contract tests and return its path. */
+  function writeStore(name, clients) {
+    const path = join(tempRoot, `${name}.json`)
+    writeFileSync(path, JSON.stringify({ clients }), 'utf8')
+    return path
+  }
+
+  /** A token long enough for At-Pet's 32-character minimum. */
+  function credential(prefix) {
+    return `${prefix}-${'x'.repeat(40)}`
   }
 
   it('exposes documented defaults', () => {
@@ -441,5 +534,459 @@ describe('dsh-atpet bridge', () => {
     ctx.listener('session/event')(session({ id: 'ses-disposed' }), { type: 'turn/start', data: { turn: 1 } })
     await flush()
     assert.equal(eventsOf('ses-disposed').length, 0)
+  })
+
+  // -------------------------------------------------------------------------
+  // At-Pet 1.3.4-beta1 wire contract (.scratch/atpet-v134-contract.md §6)
+  // -------------------------------------------------------------------------
+
+  describe('At-Pet 1.3.4-beta1 wire contract', () => {
+    /** A store path that does not exist: no token, and no ambient default store. */
+    const missingStore = join(tempRoot, 'missing-store.json')
+
+    it('keeps GET /health public: no Authorization header even when a token exists', async () => {
+      const storeToken = credential('health-store')
+      const store = writeStore('health-store', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: storeToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      pet.state.validTokens.add(storeToken)
+      pet.state.permissionDecision = 'allowed_once'
+      const ctx = start({ credentialsPath: store })
+      try {
+        const outcome = await ctx.listener('approval/request')({
+          agent: { id: 'ses-health-auth' },
+          toolName: 'ops_bash',
+        }, async () => 'unavailable')
+        assert.equal(outcome, 'allowed-once', 'the authenticated permission flow still worked')
+        const healthRequests = requestsOf('/health')
+        assert.ok(healthRequests.length >= 1, 'the plugin probed /health before asking the pet')
+        for (const request of healthRequests) {
+          assert.equal(request.headers.authorization, undefined, '/health is public and must never carry a bearer token')
+        }
+        assert.equal(requestsOf('/permission').at(-1)?.headers.authorization, `Bearer ${storeToken}`,
+          'non-health requests do carry the bearer token')
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('attaches the credential store token to POST /event', async () => {
+      const storeToken = credential('event-store')
+      const store = writeStore('event-store', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: storeToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      pet.state.validTokens.add(storeToken)
+      const ctx = start({ credentialsPath: store })
+      try {
+        ctx.listener('session/event')(session({ id: 'ses-store-auth' }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', 'ses-store-auth').length >= 1, '/event attempt')
+        const posted = requestsOf('/event', 'ses-store-auth')[0]
+        assert.equal(posted.headers.authorization, `Bearer ${storeToken}`)
+        await pet.waitFor(() => eventsOf('ses-store-auth').length >= 1, 'the accepted event')
+        assert.equal(pet.state.unauthorized, 0, 'the pet accepted the credential')
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('prefers AT_PET_API_TOKEN over the per-agent token and the store', async () => {
+      const storeToken = credential('env-store')
+      const agentToken = credential('agent-token')
+      const explicitToken = credential('explicit-token')
+      const store = writeStore('env-store', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: storeToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      for (const token of [storeToken, agentToken, explicitToken]) pet.state.validTokens.add(token)
+      process.env.AT_PET_API_TOKEN_DEEPSEEKHARNESS = agentToken
+      process.env.AT_PET_API_TOKEN = explicitToken
+      const ctx = start({ credentialsPath: store })
+      try {
+        ctx.listener('session/event')(session({ id: 'ses-env-token' }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', 'ses-env-token').length >= 1, '/event attempt')
+        assert.equal(requestsOf('/event', 'ses-env-token')[0].headers.authorization, `Bearer ${explicitToken}`,
+          'AT_PET_API_TOKEN is the explicit process-wide override')
+      } finally {
+        delete process.env.AT_PET_API_TOKEN_DEEPSEEKHARNESS
+        delete process.env.AT_PET_API_TOKEN
+        ctx.dispose()
+      }
+    })
+
+    it('prefers AT_PET_API_TOKEN_DEEPSEEKHARNESS over the credential store', async () => {
+      const storeToken = credential('agent-store')
+      const agentToken = credential('deepseekharness-token')
+      const store = writeStore('agent-store', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: storeToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      pet.state.validTokens.add(storeToken)
+      pet.state.validTokens.add(agentToken)
+      process.env.AT_PET_API_TOKEN_DEEPSEEKHARNESS = agentToken
+      const ctx = start({ credentialsPath: store })
+      try {
+        ctx.listener('session/event')(session({ id: 'ses-agent-token' }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', 'ses-agent-token').length >= 1, '/event attempt')
+        assert.equal(requestsOf('/event', 'ses-agent-token')[0].headers.authorization, `Bearer ${agentToken}`,
+          'the per-agent environment variable wins over the store')
+      } finally {
+        delete process.env.AT_PET_API_TOKEN_DEEPSEEKHARNESS
+        ctx.dispose()
+      }
+    })
+
+    it('selects the deepseekharness client, skipping administrators and short tokens', async () => {
+      const adminToken = credential('admin')
+      const otherToken = credential('claudecode')
+      const goodToken = credential('good')
+      const store = writeStore('selection', [
+        { id: 'admin', agentKey: 'deepseekharness', token: adminToken, administrator: true },
+        { id: 'short', agentKey: 'deepseekharness', token: 'too-short', administrator: false },
+        { id: 'other', agentKey: 'claudecode', token: otherToken, administrator: false },
+        { id: 'good', agentKey: 'deepseekharness', token: goodToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      for (const token of [adminToken, otherToken, goodToken]) pet.state.validTokens.add(token)
+      const ctx = start({ credentialsPath: store })
+      try {
+        ctx.listener('session/event')(session({ id: 'ses-select' }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', 'ses-select').length >= 1, '/event attempt')
+        assert.equal(requestsOf('/event', 'ses-select')[0].headers.authorization, `Bearer ${goodToken}`,
+          'only the matching non-admin client with a 32+ character token may be used')
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('resolves the store from AT_PET_CREDENTIALS when credentialsPath is empty', async () => {
+      const storeToken = credential('env-path')
+      const store = writeStore('env-path', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: storeToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      pet.state.validTokens.add(storeToken)
+      process.env.AT_PET_CREDENTIALS = store
+      const ctx = start({ credentialsPath: '' })
+      try {
+        ctx.listener('session/event')(session({ id: 'ses-env-path' }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', 'ses-env-path').length >= 1, '/event attempt')
+        assert.equal(requestsOf('/event', 'ses-env-path')[0].headers.authorization, `Bearer ${storeToken}`)
+      } finally {
+        delete process.env.AT_PET_CREDENTIALS
+        ctx.dispose()
+      }
+    })
+
+    it('prefers the credentialsPath config over AT_PET_CREDENTIALS', async () => {
+      const configToken = credential('config-path')
+      const envToken = credential('env-path-alt')
+      const configStore = writeStore('config-path', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: configToken, administrator: false },
+      ])
+      const envStore = writeStore('env-path-alt', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: envToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      pet.state.validTokens.add(configToken)
+      pet.state.validTokens.add(envToken)
+      process.env.AT_PET_CREDENTIALS = envStore
+      const ctx = start({ credentialsPath: configStore })
+      try {
+        ctx.listener('session/event')(session({ id: 'ses-path-priority' }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', 'ses-path-priority').length >= 1, '/event attempt')
+        assert.equal(requestsOf('/event', 'ses-path-priority')[0].headers.authorization, `Bearer ${configToken}`,
+          'the patch row config wins over the environment store path')
+      } finally {
+        delete process.env.AT_PET_CREDENTIALS
+        ctx.dispose()
+      }
+    })
+
+    it('sends neither requests nor a token to a non-loopback baseUrl', async () => {
+      const storeToken = credential('non-loopback')
+      const store = writeStore('non-loopback', [
+        { id: 'dsh', agentKey: 'deepseekharness', token: storeToken, administrator: false },
+      ])
+      pet.state.requireAuth = true
+      pet.state.validTokens.add(storeToken)
+      const port = new URL(baseUrl).port
+      const ctx = start({ baseUrl: `http://0.0.0.0:${port}`, credentialsPath: store })
+      try {
+        ctx.listener('session/event')(session({ id: 'ses-non-loopback' }), { type: 'turn/start', data: { turn: 1 } })
+        let delegated = false
+        const outcome = await ctx.listener('approval/request')({
+          agent: { id: 'ses-non-loopback-approval' },
+          toolName: 'ops_bash',
+        }, async () => {
+          delegated = true
+          return 'allowed-once'
+        })
+        await flush(200)
+        assert.equal(delegated, true, 'approvals fall back to the Harness UI off loopback')
+        assert.equal(outcome, 'allowed-once')
+        assert.equal(eventsOf('ses-non-loopback').length, 0, 'events are not posted off loopback')
+        assert.equal(requestsOf('/event').length, 0)
+        for (const request of pet.state.requests) {
+          assert.equal(request.headers.authorization, undefined, 'a bearer token must never be sent off loopback')
+        }
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('starts a run with turnStart/sequence 0 and increments the sequence', async () => {
+      const ctx = start({ credentialsPath: missingStore })
+      const sid = 'ses-ordered'
+      const listener = ctx.listener('session/event')
+      try {
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 1 } })
+        listener(session({ id: sid }), {
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello pet' }] },
+        })
+        listener(session({ id: sid }), { type: 'tool/call', data: { turn: 1, name: 'ops_bash', callId: 'c1', arguments: '{}' } })
+        listener(session({ id: sid }), { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'call-9' } } })
+        listener(session({ id: sid }), { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+        await pet.waitFor(() => eventsOf(sid).length >= 5, 'five ordered events')
+        const mirrored = eventsOf(sid)
+        assert.deepEqual(mirrored.map((event) => event.event),
+          ['thinking', 'user_prompt_submit', 'tool_start', 'tool_end', 'done'])
+        mirrored.forEach((event, index) => {
+          assert.equal(event.runId, 'dsh-1', `event ${index} runId`)
+          assert.equal(event.sequence, index, `event ${index} sequence`)
+          assert.equal(event.eventId, `${sid}:dsh-1:${index}`, `event ${index} eventId`)
+          assert.equal(typeof event.occurredAt, 'string')
+          assert.ok(Number.isFinite(Date.parse(event.occurredAt)), `event ${index} occurredAt is ISO 8601: ${event.occurredAt}`)
+        })
+        assert.equal(mirrored[0].turnStart, true, 'the first event of a run starts the turn')
+        for (const event of mirrored.slice(1)) assert.notEqual(event.turnStart, true)
+        assert.equal(mirrored[2].toolCallId, 'c1')
+        assert.equal(mirrored[3].toolCallId, 'call-9')
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('opens a new run on the next turn and restarts the sequence', async () => {
+      const ctx = start({ credentialsPath: missingStore })
+      const sid = 'ses-ordered-turn2'
+      const listener = ctx.listener('session/event')
+      try {
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 1 } })
+        listener(session({ id: sid }), { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 2 } })
+        await pet.waitFor(() => eventsOf(sid).length >= 3, 'three ordered events')
+        const mirrored = eventsOf(sid)
+        assert.deepEqual(mirrored.map((event) => [event.event, event.runId, event.sequence, event.turnStart ?? false]), [
+          ['thinking', 'dsh-1', 0, true],
+          ['done', 'dsh-1', 1, false],
+          ['thinking', 'dsh-2', 0, true],
+        ])
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('opens a run from the first observed event when loaded mid-turn', async () => {
+      const ctx = start({ credentialsPath: missingStore })
+      const sid = 'ses-mid-turn'
+      try {
+        ctx.listener('session/event')(session({ id: sid }), {
+          type: 'tool/call',
+          data: { turn: 7, name: 'ops_write', callId: 'late-1', arguments: '{}' },
+        })
+        await pet.waitFor(() => eventsOf(sid).length >= 1, 'tool_start event')
+        const event = eventsOf(sid)[0]
+        assert.equal(event.event, 'tool_start')
+        assert.equal(event.runId, 'dsh-7')
+        assert.equal(event.sequence, 0)
+        assert.equal(event.turnStart, true)
+        assert.equal(event.toolCallId, 'late-1')
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('takes toolCallId from data.message.toolCallId on tool results', async () => {
+      const ctx = start({ credentialsPath: missingStore })
+      const sid = 'ses-toolcallid'
+      const listener = ctx.listener('session/event')
+      try {
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 1 } })
+        listener(session({ id: sid }), {
+          type: 'tool/result',
+          data: { turn: 1, toolCallId: 'spoofed', message: { toolCallId: 'call-42' } },
+        })
+        await pet.waitFor(() => eventsOf(sid).length >= 2, 'tool_end event')
+        assert.equal(eventsOf(sid)[1].event, 'tool_end')
+        assert.equal(eventsOf(sid)[1].toolCallId, 'call-42',
+          'tool_end uses event.data.message.toolCallId, not a top-level callId')
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('drops work events that arrive after the run is terminal', async () => {
+      const ctx = start({ credentialsPath: missingStore })
+      const sid = 'ses-late-work'
+      const listener = ctx.listener('session/event')
+      try {
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 1 } })
+        listener(session({ id: sid }), { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+        await pet.waitFor(() => eventsOf(sid).length >= 2, 'run start and end')
+        listener(session({ id: sid }), { type: 'tool/call', data: { turn: 1, name: 'ops_bash', callId: 'late', arguments: '{}' } })
+        listener(session({ id: sid }), { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'late' } } })
+        await flush(250)
+        assert.deepEqual(eventsOf(sid).map((event) => event.event), ['thinking', 'done'],
+          'late tool events are discarded without a POST')
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 2 } })
+        await pet.waitFor(() => eventsOf(sid).length >= 3, 'the next explicit turn starts a new run')
+        const resumed = eventsOf(sid)[2]
+        assert.equal(resumed.runId, 'dsh-2')
+        assert.equal(resumed.sequence, 0)
+        assert.equal(resumed.turnStart, true)
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('orders session_end after the last run and leaves a run-less session unordered', async () => {
+      const ctx = start({ credentialsPath: missingStore })
+      const withRun = 'ses-end-with-run'
+      const noRun = 'ses-end-no-run'
+      const listener = ctx.listener('session/event')
+      const disposed = ctx.listener('session/disposed')
+      try {
+        listener(session({ id: withRun }), { type: 'turn/start', data: { turn: 4 } })
+        listener(session({ id: withRun }), { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } })
+        await pet.waitFor(() => eventsOf(withRun).length >= 2, 'run events')
+        disposed(session({ id: withRun }))
+        disposed(session({ id: noRun }))
+        await pet.waitFor(() => eventsOf(withRun).length >= 3 && eventsOf(noRun).length >= 1, 'session_end events')
+        const ended = eventsOf(withRun).at(-1)
+        assert.equal(ended.event, 'session_end')
+        assert.equal(ended.runId, 'dsh-4')
+        assert.equal(ended.sequence, 2)
+        assert.equal(ended.eventId, `${withRun}:dsh-4:2`)
+        const bare = eventsOf(noRun)[0]
+        assert.equal(bare.event, 'session_end')
+        assert.equal(bare.runId, undefined)
+        assert.equal(bare.sequence, undefined)
+        assert.equal(bare.eventId, undefined)
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('pauses event reporting after the pet rejects the credential', async () => {
+      const envToken = credential('rejected')
+      process.env.AT_PET_API_TOKEN = envToken
+      pet.state.eventStatus = 401
+      const ctx = start({ credentialsPath: missingStore })
+      const sid = 'ses-event-401'
+      const listener = ctx.listener('session/event')
+      try {
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', sid).length >= 1, 'the first event attempt')
+        await pet.waitFor(() => ctx.logs.some((line) => /rejected/i.test(line)), 'the 401 to register')
+        listener(session({ id: sid }), { type: 'tool/call', data: { turn: 1, name: 'ops_bash', callId: 'c401', arguments: '{}' } })
+        await flush(300)
+        assert.equal(requestsOf('/event', sid).length, 1,
+          'a rejected credential pauses reporting: the second event must not be posted')
+        assert.equal(requestsOf('/event', sid)[0].headers.authorization, `Bearer ${envToken}`)
+        assert.equal(eventsOf(sid).length, 0)
+      } finally {
+        delete process.env.AT_PET_API_TOKEN
+        ctx.dispose()
+      }
+    })
+
+    it('resumes event reporting once the rejected credential changes', async () => {
+      const firstToken = credential('rotate-first')
+      const secondToken = credential('rotate-second')
+      process.env.AT_PET_API_TOKEN = firstToken
+      pet.state.eventStatus = 401
+      const ctx = start({ credentialsPath: missingStore })
+      const sid = 'ses-event-resume'
+      const listener = ctx.listener('session/event')
+      try {
+        listener(session({ id: sid }), { type: 'turn/start', data: { turn: 1 } })
+        await pet.waitFor(() => requestsOf('/event', sid).length >= 1, 'the rejected attempt')
+        await pet.waitFor(() => ctx.logs.some((line) => /rejected/i.test(line)), 'the 401 to register')
+        process.env.AT_PET_API_TOKEN = secondToken
+        listener(session({ id: sid }), { type: 'tool/call', data: { turn: 1, name: 'ops_bash', callId: 'c2', arguments: '{}' } })
+        await pet.waitFor(() => requestsOf('/event', sid).length >= 2, 'the attempt after rotation')
+        assert.equal(requestsOf('/event', sid).length, 2)
+        assert.equal(requestsOf('/event', sid)[1].headers.authorization, `Bearer ${secondToken}`,
+          'the pause lifts as soon as the resolved token changes')
+      } finally {
+        delete process.env.AT_PET_API_TOKEN
+        ctx.dispose()
+      }
+    })
+
+    it('falls back to the Harness UI when /permission is rejected', async () => {
+      process.env.AT_PET_API_TOKEN = credential('permission-rejected')
+      try {
+        for (const status of [401, 403, 429]) {
+          pet.state.permissionStatus = status
+          const ctx = start({ credentialsPath: missingStore })
+          try {
+            let delegated = false
+            const outcome = await ctx.listener('approval/request')({
+              agent: { id: `ses-permission-${status}` },
+              toolName: 'ops_bash',
+            }, async () => {
+              delegated = true
+              return 'unavailable'
+            })
+            assert.equal(delegated, true, `a ${status} response hands the decision back to the Harness`)
+            assert.equal(outcome, 'unavailable')
+            assert.equal(pet.state.permissions.size, 0)
+          } finally {
+            ctx.dispose()
+          }
+        }
+      } finally {
+        delete process.env.AT_PET_API_TOKEN
+      }
+    })
+
+    it('backs off from approvals when /health requires auth and no token exists', async () => {
+      pet.state.requireAuth = true
+      const ctx = start({ credentialsPath: missingStore })
+      try {
+        const approval = ctx.listener('approval/request')
+        const next = async () => 'unavailable'
+        assert.equal(await approval({ agent: { id: 'ses-auth-missing-1' }, toolName: 'ops_bash' }, next), 'unavailable')
+        assert.equal(await approval({ agent: { id: 'ses-auth-missing-2' }, toolName: 'ops_bash' }, next), 'unavailable')
+        await flush(150)
+        assert.equal(requestsOf('/permission').length, 0, 'no permission prompts are created without a credential')
+        const hints = ctx.logs.filter((line) => /auth/i.test(line))
+        assert.equal(hints.length, 1,
+          `exactly one authentication hint per plugin instance, got: ${JSON.stringify(ctx.logs)}`)
+        // Two fire-and-forget events must not become a 401 storm either: the
+        // first rejected attempt pauses reporting.
+        ctx.listener('session/event')(session({ id: 'ses-auth-missing' }), { type: 'turn/start', data: { turn: 1 } })
+        ctx.listener('session/event')(session({ id: 'ses-auth-missing' }), {
+          type: 'tool/call',
+          data: { turn: 1, name: 'ops_bash', callId: 'missing', arguments: '{}' },
+        })
+        await pet.waitFor(() => requestsOf('/event', 'ses-auth-missing').length >= 1, 'the first event attempt')
+        await flush(300)
+        assert.equal(requestsOf('/event', 'ses-auth-missing').length, 1,
+          'after the first 401 the plugin stays quiet instead of retrying every turn')
+      } finally {
+        ctx.dispose()
+      }
+    })
+
+    it('documents the new credential default', () => {
+      assert.equal(DEFAULTS.credentialsPath, '')
+      assert.ok(DEFAULTS.approvalTimeoutMs <= 600_000)
+      assert.ok(DEFAULTS.questionTimeoutMs <= 600_000)
+    })
   })
 })

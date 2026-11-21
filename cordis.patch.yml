@@ -12,6 +12,14 @@
         # Agent identity reported to At-Pet; it normalizes to the "deepseekharness"
         # registry key, so the pet shows the DeepSeek Harness icon and name.
         agentApp: deepseek-harness
+        # Path to At-Pet's client credential store (At-Pet 1.3.4+ requires a
+        # bearer token on every endpoint except GET /health). Leave this empty:
+        # the plugin then uses AT_PET_CREDENTIALS, or the platform default
+        #   Windows: %LOCALAPPDATA%\Ni-ShuWu\At-Pet\api-security\clients.json
+        #   macOS:   ~/Library/Application Support/Ni-ShuWu/At-Pet/api-security/clients.json
+        #   Linux:   $XDG_DATA_HOME/Ni-ShuWu/At-Pet/api-security/clients.json
+        # Only a loopback baseUrl ever receives the token.
+        # credentialsPath: ''
         # Mirror turn/tool activity onto the pet.
         reportEvents: true
         # Give delegated (subagent) sessions their own pet window.

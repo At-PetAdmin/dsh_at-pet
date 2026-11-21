@@ -1,7 +1,7 @@
 {
   "name": "dsh-atpet",
-  "version": "1.0.0",
-  "description": "Bridge DeepSeek Harness to the At-Pet desktop pet: mirror turns and tool calls onto the pet, and relay approvals and questions to the pet window",
+  "version": "1.1.0",
+  "description": "Bridge DeepSeek Harness to the At-Pet desktop pet: mirror ordered turns and tool calls onto the pet, relay approvals and questions to the pet window, and discover At-Pet 1.3.4+ bearer credentials for loopback requests",
   "type": "module",
   "main": "index.js",
   "icon": "icon.svg",
