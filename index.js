@@ -497,7 +497,10 @@ export function apply(ctx, config) {
   function describeSession(session) {
     const header = session?.header ?? {}
     const id = typeof header.id === 'string' ? header.id : ''
-    const parent = typeof header.parentSession === 'string' ? header.parentSession : ''
+    // Only `origin` marks a subagent. A side conversation (dsh 0.3) or an old fork
+    // names a parent as well, but the user talks to it like to any other session.
+    const isSubagent = header.origin === 'subagent'
+    const parent = isSubagent && typeof header.parentSession === 'string' ? header.parentSession : ''
     let model = ''
     try {
       const context = typeof session?.requestContext === 'function' ? session.requestContext() : undefined
@@ -505,7 +508,7 @@ export function apply(ctx, config) {
     } catch {
       model = ''
     }
-    return { id, parent, model, isSubagent: parent !== '' || header.origin === 'subagent' }
+    return { id, parent, model, isSubagent }
   }
 
   // --- Ordered event stream ------------------------------------------------
@@ -657,8 +660,15 @@ export function apply(ctx, config) {
         break
       case 'user/message': {
         const source = event.data?.source
-        if (typeof source?.kind === 'string' && source.kind !== 'user') break
-        report(session, 'user_prompt_submit', settings.includePromptText ? textOfContent(event.data?.content) : '', { turn })
+        const header = session?.header
+        // Since dsh 0.3 a subagent gets its task as a message from its parent, after a
+        // block that names the sender.
+        const isTask = source?.kind === 'agent-message' && header?.origin === 'subagent'
+          && source.senderSessionId === header.parentSession
+        if (typeof source?.kind === 'string' && source.kind !== 'user' && !isTask) break
+        const content = event.data?.content
+        const text = textOfContent(isTask && Array.isArray(content) ? content.slice(1) : content)
+        report(session, 'user_prompt_submit', settings.includePromptText ? text : '', { turn })
         break
       }
       case 'tool/call':
@@ -790,8 +800,10 @@ export function apply(ctx, config) {
     if (items.length !== 1) return next()
     const item = items[0]
     if (typeof item?.question !== 'string' || item.question.trim() === '') return next()
-    // A plan-review prompt drives the Harness UI's own approve button; leave it there.
-    if (item.intent !== undefined) return next()
+    // Left in the Harness: a plan review or permission, which drives its own buttons
+    // (`intent`), a notice with a longer text such as the one about computer use in
+    // dsh 0.3 (`detail`), and a question with several answers, as the pet offers one.
+    if (item.intent !== undefined || item.detail !== undefined || item.multiSelect === true) return next()
     const labels = (Array.isArray(item.options) ? item.options : [])
       .map((option) => (typeof option?.label === 'string' ? option.label.trim() : ''))
       .filter((label) => label !== '')
@@ -799,7 +811,7 @@ export function apply(ctx, config) {
     const agent = request.agent ?? ctx.get('agents')?.currentInitiator?.()
     const sessionId = typeof agent?.id === 'string' ? agent.id : ''
     const body = { agentApp: settings.agentApp, question: clip(item.question, 2000), sessionId }
-    const header = asString(item.header, '') || clip(asString(item.detail, ''), 160)
+    const header = asString(item.header, '')
     if (header !== '') body.header = header
     if (labels.length > 0) body.choices = labels
     const done = await askPet('question', body, settings.questionTimeoutMs, request.signal)
@@ -809,7 +821,10 @@ export function apply(ctx, config) {
       const selected = labels.includes(answer) ? [answer] : []
       return { answers: [selected.length > 0 ? { id: item.id, selected } : { id: item.id, selected: [], custom: answer }] }
     }
-    if (done.outcome === 'aborted' && request.signal?.aborted) return { answers: [] }
+    // The Harness withdrew the question: the turn was stopped, or the waiting time of
+    // a timed question is over. An empty answer would count as "skipped by the user",
+    // and a timed question could then no longer be answered in the Harness.
+    if (done.outcome === 'aborted') request.signal?.throwIfAborted()
     return next()
   })
 }
