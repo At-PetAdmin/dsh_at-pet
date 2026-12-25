@@ -19,11 +19,11 @@
 ## 前提
 
 - Windows 10/11，At-Pet 已启动（默认监听 `127.0.0.1:8765`）。At-Pet 1.3.4+ 首次启动会生成凭证库，插件自动发现自己的 token；找不到凭证或凭证失配时的表现见「凭证与鉴权」。
-- DeepSeek Harness（`dsh`）0.2.x（包内 `engines.dsh` 声明 `>=0.2.0 <0.3.0-0`）。插件只用 Host 侧公开的 Cordis 事件，无第三方依赖，也没有安装期构建脚本。
+- DeepSeek Harness（`dsh`）0.2.x 或 0.3.x（包内 `engines.dsh` 声明 `>=0.2.0 <0.4.0-0`，已在 0.2.2-rc.5、0.3.0-rc.4 和 0.3.0-rc.5 上实测）。0.3.x 需要本插件 `1.2.0` 或更高版本。插件只用 Host 侧公开的 Cordis 事件，无第三方依赖，也没有安装期构建脚本。
 
 ## 安装
 
-已发布到 npm：**`dsh-atpet`**（<https://www.npmjs.com/package/dsh-atpet>）。registry 上的最新版是 `1.0.0`；`1.1.0`（适配 At-Pet 1.3.4+ 鉴权与事件有序契约）待发布，发布前用下面的本地目录 / GitHub 方式安装。
+已发布到 npm：**`dsh-atpet`**（<https://www.npmjs.com/package/dsh-atpet>）。At-Pet 1.3.4+ 需要 `1.1.0` 或更高版本，DeepSeek Harness 0.3.x 需要 `1.2.0` 或更高版本。
 
 ### Harness 内（推荐）
 
@@ -32,9 +32,9 @@
 plugin_manager({ action: 'install_bundle', target: 'dsh-atpet' })
 ```
 
-也可以打开 Web 侧边栏的**插件**页，在安装框输入 `dsh-atpet`（或固定版本 `dsh-atpet@1.0.0`，`1.1.0` 发布后可用 `@1.1.0`）。确认之前它会先从 registry 读出包名、版本、描述与图标。
+也可以打开 Web 侧边栏的**插件**页，点「添加插件」，输入 `dsh-atpet`（或固定版本，例如 `dsh-atpet@1.2.0`），再点「安装」。装好后点「立即启用」；用 `plugin_manager` 安装会自动启用。
 
-安装后 Harness 立刻通过 HMR 激活，无需重启。`desktop` profile 由桌面端持有，用上面两条（Agent 工具 / Web 插件页）即可，`dsh plugin` CLI 不适用于它。
+两种方式都无需重启 Harness。`desktop` profile 由桌面端持有，用上面两条（Agent 工具 / Web 插件页）即可；用 npm 安装的 `dsh` 不能管理它。
 
 ### 命令行 profile（web / headless / sdk 等）
 
@@ -44,9 +44,11 @@ dsh plugin --profile web add dsh-atpet
 
 `dsh plugin` 会把参数转给 profile 目录里的 pnpm；安装成功后自动把 `dsh-atpet` 加进 `dsh.profile.bundles`。
 
+新版本发布后的 24 小时内，pnpm 11 默认仍安装上一版。想立即更新，请写明版本，例如 `dsh-atpet@1.2.0`。
+
 ### 不经过 npm
 
-包尚未发布到 registry、或需要离线安装时，用下面两种方式：
+想用仓库里还没发布的改动，或访问不了 npm 时，用下面两种方式：
 
 ```js
 plugin_manager({ action: 'install_bundle', target: 'github:At-PetAdmin/dsh_at-pet' })  // 直接从 GitHub 装
@@ -128,6 +130,7 @@ At-Pet 1.3.4 起，本地 API 除 `GET /health` 外全部要求 `Authorization: 
 - 读的是**已提交的会话日志**，所以重试、重放、子代理都不会让桌宠错位；工具失败不算回合失败，桌宠不会因此提前退场。
 - `agentApp` 默认 `deepseek-harness`，At-Pet 归一化成注册键 `deepseekharness`，显示为「DeepSeek Harness」。
 - 模型名取自会话的请求上下文，子代理会话带 `parentSessionId` 单独开一只桌宠（`reportSubagents: false` 可关闭）。
+- 会话是不是子代理，只看它的 `origin`。0.3 的侧边对话虽然也记录来源会话，但按普通会话显示。
 
 ### 2. 权限转接（`/permission`）
 
@@ -143,7 +146,9 @@ Harness 需要批准某个工具时，插件把请求发到桌宠窗口（标题
 
 ### 3. 提问转接（`/question`）
 
-`ask_user_question` 只问**一个问题**且带选项时，插件把它发到桌宠：选项变成下拉框，选中的那一项就是答案。多问题、纯开放问题、以及 plan-review 提示（`intent`）都留在 Harness 里，避免把复杂的交互压扁成一个气泡。
+`ask_user_question` 只问**一个问题**时，插件把它发到桌宠：有选项就选一项，没有选项就填写回答。以下提问留在 Harness 里，避免把复杂的交互压扁成一个气泡：一次问多个问题、多选题、计划审阅等带 `intent` 的提示，以及带长说明（`detail`）的通知，例如 0.3 的电脑操作功能介绍。
+
+Harness 撤回提问时（回合被中止，或计时问题到期），桌宠上的提问随之关闭，插件不会替用户作答；到期的计时问题仍可在 Harness 里回答。
 
 ## 事件有序性
 
@@ -170,7 +175,7 @@ run 生命周期：
 
 ## 配置
 
-全部可选。默认值写在本包的 `cordis.patch.yml`（安装后即 profile 里的那一行 `dsh-atpet`），直接改这个文件即可；也可以在 profile 的 `cordis.patch.yml` 里按 id 覆盖同一行：
+全部可选，默认值写在本包的 `cordis.patch.yml`。要修改，请在 profile 的 `cordis.patch.yml` 里按 id 覆盖同一行；不要改已安装包里的文件，更新时会被覆盖：
 
 ```yaml
 - id: dsh-atpet
@@ -222,6 +227,7 @@ plugin_manager({ action: 'set_plugin', target: 'atpet-hooks-codex', enabled: fal
 
 | 现象 | 检查 |
 | --- | --- |
+| 升级到 DeepSeek Harness 0.3 后桌宠不动了 | 日志里有 `skipping profile bundle "dsh-atpet"`：旧版插件不支持 0.3，会被跳过。在**插件**页更新它，或运行 `dsh plugin --profile web add dsh-atpet@1.2.0` |
 | 桌宠完全不动 | At-Pet 是否在跑：`curl http://127.0.0.1:8765/health`；`/state` 里有没有 `DeepSeek Harness` 会话 |
 | 桌宠动了但显示别的 agent | `agentApp` 被改成了别的值 |
 | 权限弹在 Harness 而不是桌宠 | At-Pet 没启动，或 `bridgeApprovals: false`，或 120 秒超时已过，或没找到凭证（见「凭证与鉴权」） |
@@ -241,4 +247,4 @@ node --test "test/*.test.mjs"
 node test/bridge.test.mjs        # 等价的单文件跑法
 ```
 
-共 34 个用例。既有 15 个覆盖事件映射、子代理分窗、失败工具不误报、权限允许/拒绝/超时/离线回退、提问选项与自定义答案、多问题让位、卸载后停止上报；新增 19 个鉴权/有序性用例覆盖 `/health` 与 `/event` 的 `Authorization` 有无、凭证库与 `AT_PET_API_TOKEN` 的优先级、`agentKey` 选择（跳过管理员与短 token）、非回环不发 token、`runId` / `sequence` / `eventId` / `occurredAt` / `turnStart`、`toolCallId`、终止后丢弃迟到事件、401 后不抛错/不刷屏并把权限回退给 Harness。测试用桩实现 At-Pet 的 `/health`、`/event`、`/permission`、`/question` 协议。
+用例覆盖事件映射、子代理分窗与任务文本、侧边对话按普通会话显示、失败工具不误报、权限允许/拒绝/超时/离线回退、提问选项与自定义答案、复杂提问让位、提问被撤回时不代答、卸载后停止上报；鉴权与有序性用例覆盖 `/health` 与 `/event` 的 `Authorization` 有无、凭证库与 `AT_PET_API_TOKEN` 的优先级、`agentKey` 选择（跳过管理员与短 token）、非回环不发 token、`runId` / `sequence` / `eventId` / `occurredAt` / `turnStart`、`toolCallId`、终止后丢弃迟到事件、401 后不抛错/不刷屏并把权限回退给 Harness。测试用桩实现 At-Pet 的 `/health`、`/event`、`/permission`、`/question` 协议。

@@ -10,7 +10,7 @@
  * `/permission` on demand, so the At-Pet 1.3.4-beta1 wire contract
  * (`.scratch/atpet-v134-contract.md`) is exercised through real sockets too.
  *
- * Run with: node --test "test/*.test.mjs"bridge.test.mjs
+ * Run with: node --test "test/*.test.mjs"
  */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -380,9 +380,39 @@ describe('dsh-atpet bridge', () => {
     ctx.dispose()
   })
 
+  it('shows the task of a delegated session, however the Harness delivers it', async () => {
+    const ctx = start()
+    const child = session({ id: 'ses-task', parent: 'ses-parent', origin: 'subagent' })
+    const say = (target, source, ...texts) => ctx.listener('session/event')(target, {
+      type: 'user/message',
+      data: { source, content: texts.map((text) => ({ type: 'text', text })) },
+    })
+    say(child, { kind: 'user' }, 'dsh 0.2 task')
+    say(child, { kind: 'agent-message', form: 'relay', senderSessionId: 'ses-parent' }, 'Agent main sent a message: ', 'dsh 0.3 task')
+    // Messages between other agents are not a prompt.
+    say(child, { kind: 'agent-message', form: 'relay', senderSessionId: 'ses-sibling' }, 'Agent b sent a message: ', 'hello')
+    say(session({ id: 'ses-parent' }), { kind: 'agent-message', form: 'relay', senderSessionId: 'ses-task' }, 'Agent c sent a message: ', 'done')
+    await pet.waitFor(() => eventsOf('ses-task').length >= 2, 'both tasks')
+    await flush()
+    assert.deepEqual(eventsOf('ses-task').map((event) => event.message), ['dsh 0.2 task', 'dsh 0.3 task'])
+    assert.equal(eventsOf('ses-parent').length, 0)
+    ctx.dispose()
+  })
+
+  it('treats side conversations and old forks as ordinary sessions', async () => {
+    const ctx = start({ reportSubagents: false })
+    for (const [id, origin] of [['ses-side', 'side'], ['ses-fork', undefined]]) {
+      ctx.listener('session/event')(session({ id, parent: 'ses-parent', origin }), { type: 'turn/start', data: { turn: 1 } })
+      await pet.waitFor(() => eventsOf(id).length >= 1, `event of ${id}`)
+      assert.equal(eventsOf(id)[0].isSubagent, false)
+      assert.equal(eventsOf(id)[0].parentSessionId, undefined)
+    }
+    ctx.dispose()
+  })
+
   it('can stay quiet about delegated sessions', async () => {
     const ctx = start({ reportSubagents: false })
-    ctx.listener('session/event')(session({ id: 'ses-quiet', parent: 'ses-parent' }), {
+    ctx.listener('session/event')(session({ id: 'ses-quiet', parent: 'ses-parent', origin: 'subagent' }), {
       type: 'turn/start',
       data: { turn: 1 },
     })
@@ -511,8 +541,24 @@ describe('dsh-atpet bridge', () => {
     ctx.dispose()
   })
 
-  it('leaves multi-question and plan-review prompts in the Harness', async () => {
-    const ctx = start()
+  it('withdraws a question with the Harness instead of answering it', async () => {
+    const ctx = start({ pollIntervalMs: 100 })
+    const wait = new AbortController()
+    const timedOut = new Error('ask_user_question timed out before the user answered')
+    const answer = ctx.listener('user-questions/request')({
+      agent: { id: 'ses-withdrawn' },
+      questions: [{ id: 'q3', question: 'Still there?', options: [{ label: 'Yes' }] }],
+      signal: wait.signal,
+    }, async () => assert.fail('nobody is left to ask'))
+    await pet.waitFor(() => pet.state.questions.size === 1, 'the question on the pet')
+    wait.abort(timedOut)
+    await assert.rejects(answer, timedOut)
+    await pet.waitFor(() => pet.state.questions.size === 0, 'question cancellation')
+    ctx.dispose()
+  })
+
+  it('leaves prompts that need more than one short answer in the Harness', async () => {
+    const ctx = start({ questionTimeoutMs: 5_000 })
     let calls = 0
     const next = async () => {
       calls += 1
@@ -524,7 +570,14 @@ describe('dsh-atpet bridge', () => {
     await ctx.listener('user-questions/request')({
       questions: [{ id: 'c', question: 'plan?', intent: { kind: 'plan-review', approve: 'ok' } }],
     }, next)
-    assert.equal(calls, 2)
+    await ctx.listener('user-questions/request')({
+      questions: [{ id: 'd', question: 'New feature', detail: 'A long notice', options: [{ label: 'Got it' }] }],
+    }, next)
+    await ctx.listener('user-questions/request')({
+      questions: [{ id: 'e', question: 'which ones?', options: [{ label: 'one' }, { label: 'two' }], multiSelect: true }],
+    }, next)
+    assert.equal(calls, 4)
+    assert.equal(pet.state.requests.filter((request) => request.path === '/question').length, 0)
     ctx.dispose()
   })
 
