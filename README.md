@@ -131,11 +131,12 @@ At-Pet 1.3.4 起，本地 API 除 `GET /health` 外全部要求 `Authorization: 
 
 ### 2. 权限转接（`/permission`）
 
-Harness 需要批准某个工具时，插件把请求发到桌宠窗口（标题 = 工具名，详情 = Harness 给出的理由）。桌宠上点「Allow once」→ 工具放行；点「Deny」或关窗 → 拒绝。
+Harness 需要批准某个工具时，插件把请求发到桌宠窗口：标题是工具名，详情依次是要执行的命令、程序或要改动的文件，工作目录，以及 Harness 给出的理由。其他工具列出全部参数，看不见的字符显示为编码，例如 `[U+202E]`。桌宠上点「Allow once」→ 工具放行；点「Deny」或关窗 → 拒绝。
 
 这条通路**只在 At-Pet 应答 `/health` 时**才接管，且以下情况一律 `next()` 交回 Harness 原生批准界面：
 
 - At-Pet 未启动 / 端口不可达 / 请求发不出去；
+- 内容太长，桌宠窗口无法完整显示，或找不到对应的工具调用（桌宠会提示去 DeepSeek Harness 中确认）；
 - 超时（`approvalTimeoutMs`，默认 120 秒）没人点；
 - 桌宠那边请求被取消（`DELETE`）。
 

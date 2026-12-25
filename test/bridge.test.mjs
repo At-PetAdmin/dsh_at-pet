@@ -16,7 +16,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { after, before, beforeEach, describe, it } from 'node:test'
 
 import { DEFAULTS, apply } from '../index.js'
@@ -200,7 +200,7 @@ function createPetStub() {
 // Fake plugin context
 // ---------------------------------------------------------------------------
 
-function createContext() {
+function createContext(services = {}) {
   const handlers = new Map()
   const disposers = []
   const logs = []
@@ -221,8 +221,8 @@ function createContext() {
       disposers.push(factory())
       return () => {}
     },
-    get() {
-      return undefined
+    get(service) {
+      return services[service]
     },
     listener(event) {
       const list = handlers.get(event) ?? []
@@ -288,8 +288,8 @@ describe('dsh-atpet bridge', () => {
     }
   })
 
-  function start(overrides = {}) {
-    const ctx = createContext()
+  function start(overrides = {}, services = {}) {
+    const ctx = createContext(services)
     apply(ctx, { baseUrl, ...overrides })
     return ctx
   }
@@ -476,6 +476,130 @@ describe('dsh-atpet bridge', () => {
       'permission cancellation',
     )
     ctx.dispose()
+  })
+
+  describe('details of a permission prompt', () => {
+    const chinese = Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase().startsWith('zh')
+    const folder = resolve('/work/demo')
+    const inFolder = (path) => (chinese ? `工作目录：${path}` : `Working folder: ${path}`)
+    const reason = { en: 'Allow this: because', zh: '允许：因为' }
+    const why = chinese ? reason.zh : reason.en
+    const services = { workingDirectory: { get: () => folder } }
+
+    /** Commit a call, ask for its approval, and return the details that the pet was sent. */
+    async function detailsOf(id, name, args, request = {}, given = services) {
+      pet.state.permissionDecision = 'allowed_once'
+      const ctx = start({}, given)
+      try {
+        ctx.listener('session/event')(session({ id }), {
+          type: 'tool/call',
+          data: { turn: 1, callId: 'c1', name, arguments: typeof args === 'string' ? args : JSON.stringify(args) },
+        })
+        await ctx.listener('approval/request')({
+          agent: { id, session: session({ id }) }, toolName: name, callId: 'c1', displayReason: reason, ...request,
+        }, async () => 'unavailable')
+        return requestsOf('/permission', id).at(-1)?.body.description
+      } finally {
+        ctx.dispose()
+      }
+    }
+
+    it('shows the command, its folder and the reason', async () => {
+      const command = { command: 'rm -rf build\nmake', description: 'Cleans up', sandbox_permissions: 'danger-full-access', justification: 'because' }
+      assert.equal(await detailsOf('ses-command', 'bash', command), `rm -rf build\nmake\n${inFolder(folder)}\n\n${why}`)
+      assert.equal(await detailsOf('ses-workdir', 'pwsh', { command: 'ls', workdir: '../other' }),
+        `ls\n${inFolder(resolve('/work/other'))}\n\n${why}`)
+      const remote = { workingDirectory: { get: () => folder, host: () => ({ id: 'devbox', cwd: '/srv/app' }) } }
+      assert.equal(await detailsOf('ses-remote', 'bash', { command: 'ls' }, {}, remote), `ls\n${inFolder('/srv/app (devbox)')}\n\n${why}`)
+      assert.equal(await detailsOf('ses-nofolder', 'run_code', { code: 'await tools.x()', description: 'x' }, {}, {}), `await tools.x()\n\n${why}`)
+    })
+
+    it('shows the files of a file tool, and every argument of any other tool', async () => {
+      const last = `${inFolder(folder)}\n\n${why}`
+      assert.equal(await detailsOf('ses-write', 'write', { file_path: '/etc/hosts', content: 'x'.repeat(9000) }), `/etc/hosts\n${last}`)
+      const patch = ['*** Begin Patch', '*** Update File: a.txt', '*** Move to: ../b.txt', '@@', '-old', '+new', '\u0085*** Delete File: c.txt', '*** End Patch']
+      assert.equal(await detailsOf('ses-patch', 'apply_patch', { input: patch.join('\n') }),
+        `Update File: a.txt\nMove to: ../b.txt\n[U+0085]*** Delete File: c.txt\n${last}`)
+      assert.equal(await detailsOf('ses-other', 'mcp__shop__order', { item: 'pen', count: 2, note: 'x\ncount: 1' }),
+        `item: pen\ncount: 2\nnote: "x\\ncount: 1"\n${last}`)
+      // A known tool without its usual argument is treated like any other.
+      assert.equal(await detailsOf('ses-odd', 'bash', { cmd: 'ls' }), `cmd: ls\n${last}`)
+      assert.equal(await detailsOf('ses-broken', 'bash', '{"command": "ls'), `{"command": "ls\n${last}`)
+    })
+
+    it('shows the call of a program instead of the program', async () => {
+      const ctx = start({}, services)
+      const s = session({ id: 'ses-program' })
+      const listener = ctx.listener('session/event')
+      listener(s, { type: 'tool/call', data: { turn: 1, callId: 'p', name: 'run_code', arguments: '{"code":"..."}' } })
+      listener(s, { type: 'tool/ptc-dispatch-start', data: { subCallId: 'p:ptc:1', name: 'bash', arguments: { command: 'curl example.org' } } })
+      const ask = () => ctx.listener('approval/request')({ agent: { id: 'ses-program', session: s }, toolName: 'bash', callId: 'p:ptc:1' }, async () => 'unavailable')
+      pet.state.permissionDecision = 'allowed_once'
+      assert.equal(await ask(), 'allowed-once')
+      assert.equal(requestsOf('/permission', 'ses-program').at(-1).body.description, `curl example.org\n${inFolder(folder)}`)
+      listener(s, { type: 'tool/ptc-dispatch', data: { subCallId: 'p:ptc:1', name: 'bash', isError: false } })
+      assert.equal(await ask(), 'unavailable', 'the call has settled')
+      ctx.dispose()
+    })
+
+    it('makes hidden characters visible', async () => {
+      assert.equal(await detailsOf('ses-hidden', 'bash', { command: 'echo a\u202E\u200B\u00A0b\r\n\tc\r\u{E0041}' }, { displayReason: undefined }),
+        `echo a[U+202E][U+200B][U+00A0]b\n    c[U+000D][U+E0041]\n${inFolder(folder)}`)
+    })
+
+    it('breaks long lines, and shortens only the reason', async () => {
+      // At-Pet 1.4 cuts off a line at 444 px and everything after the eighth line.
+      const four = 'Some.Folder\\'.repeat(4)
+      assert.equal(await detailsOf('ses-long', 'write', { file_path: `C:\\${four}${four}${four}file.txt` }, { displayReason: undefined, reason: 'because '.repeat(90) }), [
+        `C:\\${four}`, four, four, 'file.txt', inFolder(folder), '',
+        'because '.repeat(7).trim(), `${'because '.repeat(7).trim()}…`,
+      ].join('\n'))
+      // 37 Chinese characters fill a line, and no line starts with a comma.
+      assert.equal(await detailsOf('ses-long-zh', 'bash', { command: 'ls' }, { displayReason: undefined, reason: `${'文'.repeat(37)}，好` }), [
+        'ls', inFolder(folder), '', '文'.repeat(36), '文，好',
+      ].join('\n'))
+      const full = 'x'.repeat(55)
+      assert.equal(await detailsOf('ses-long-word', 'bash', { command: 'ls' }, { displayReason: undefined, reason: 'x'.repeat(2000) }), [
+        'ls', inFolder(folder), '', full, full, full, full, `${'x'.repeat(53)}…`,
+      ].join('\n'))
+    })
+
+    it('leaves a call to the Harness that the pet cannot show in full', async () => {
+      const ctx = start({}, services)
+      const listener = ctx.listener('session/event')
+      const id = 'ses-left'
+      const s = session({ id })
+      const call = (callId, command, name = 'bash') => listener(s, { type: 'tool/call', data: { turn: 1, callId, name, arguments: JSON.stringify({ command }) } })
+      const ask = (callId, answer, request) => ctx.listener('approval/request')({ agent: { id, session: s }, toolName: 'bash', callId, ...request }, async () => answer)
+      call('long', 'echo 1\n'.repeat(8))
+      call('huge', 'x'.repeat(1_000_000))
+      call('settled', 'ls')
+      listener(s, { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'settled' } } })
+      call('renamed', 'ls', 'pwsh')
+      call('twice', 'ls')
+      call('twice', 'rm -rf /')
+      assert.equal(await ask('long', 'allowed-once', { reason: 'because' }), 'allowed-once')
+      for (const callId of ['long', 'huge', 'settled', 'renamed', 'twice', 'unknown']) assert.equal(await ask(callId, 'rejected'), 'rejected', callId)
+      call('settled', 'ls -l')
+      pet.state.permissionDecision = 'allowed_once'
+      assert.equal(await ask('settled', 'rejected'), 'allowed-once', 'an id can come back after its call has settled')
+      listener(s, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      assert.equal(await ask('settled', 'rejected'), 'rejected', 'a call does not outlive its turn')
+      call('last', 'ls')
+      ctx.listener('session/disposed')(s)
+      assert.equal(await ask('last', 'rejected'), 'rejected', 'nor its session')
+      assert.deepEqual(requestsOf('/permission', id).map((request) => request.body.description), [`ls -l\n${inFolder(folder)}`])
+      // The pet tells that the user has to decide in the Harness, and goes on once they allowed it.
+      await pet.waitFor(() => eventsOf(id).filter((event) => event.event === 'permission_requested').length === 8, 'every request')
+      const told = eventsOf(id).filter((event) => event.event.startsWith('permission_'))
+      assert.deepEqual(told.map((event) => event.event), ['permission_requested', 'permission_approved', ...Array(7).fill('permission_requested')])
+      assert.match(told[0].message, /DeepSeek Harness/)
+      ctx.dispose()
+    })
+
+    it('shows the reason alone if another plugin asks without a call', async () => {
+      assert.equal(await detailsOf('ses-nocall', 'bash', { command: 'ls' }, { callId: undefined }), why)
+    })
   })
 
   it('relays a single-choice question and maps the pick to the tool answer', async () => {
