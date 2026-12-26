@@ -13,9 +13,10 @@
  *    Harness. Reading the committed log instead of interception hooks keeps the
  *    mirror exact through retries, replays, and delegated subagents.
  * 2. Approval relay — the `approval/request` waterfall is claimed only while
- *    At-Pet answers `/health`; the decision is collected from the pet window and
- *    returned as the tool approval outcome. Any failure, timeout, or missing
- *    pet delegates to `next()`, leaving the normal Harness approval UI intact.
+ *    At-Pet answers `/health`; the pet window shows the command or files and the
+ *    reason, and its decision is returned as the tool approval outcome. Any
+ *    failure, timeout, or missing pet, and a call that the window cannot show in
+ *    full, delegates to `next()`, leaving the normal Harness approval UI intact.
  * 3. Question relay — a single-question `user-questions/request` is offered to
  *    the pet bubble, whose selection becomes the tool answer.
  *
@@ -38,7 +39,7 @@ import { request as httpsRequest } from 'node:https'
 import { setMaxListeners } from 'node:events'
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 /** Documented defaults; every key can be overridden from `cordis.patch.yml`. */
 export const DEFAULTS = Object.freeze({
@@ -278,6 +279,155 @@ function errorMessage(error) {
   if (typeof error === 'string') return error
   if (typeof error === 'object' && error !== null && typeof error.message === 'string') return error.message
   return ''
+}
+
+// ---------------------------------------------------------------------------
+// Text of a permission prompt
+// ---------------------------------------------------------------------------
+
+/**
+ * At-Pet 1.4 shows the details of a request in a label of at most 444 x 140 px. It cuts
+ * off what does not fit without a sign, and also makes the label too low for a text that
+ * it has to wrap itself. Nobody should allow a command of which they saw only a part, so
+ * the plugin breaks the lines and sends no more of them than fit.
+ */
+const PROMPT_LINES = 8
+const PROMPT_WIDTH = 444
+
+/** Characters by the most px that they take in the 9 pt interface fonts of Windows. */
+const WIDTHS = [
+  [6, /[ !"'(),\-./:;?IJ[\]fijlrstz{|}]/],
+  [8, /[$*0-9BCEFKLPRSTXYZ_`a-eghknopquvxy]/],
+  [12, /[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\p{sc=Hang}\u3000-\u303F\uFF00-\uFF9F]/u],
+  [13, /[!-~]/],
+]
+const OTHER_WIDTH = 17
+
+/** Where a line can break: at blanks, and at Chinese and Japanese characters, but not before a closing mark. */
+const TOKENS = /\s+|(?:[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}（《「『【“‘]|[^\s\p{sc=Han}\p{sc=Hira}\p{sc=Kana}（《「『【“‘，。、；：！？）》」』】”’…]+)[，。、；：！？）》」』】”’…]*|[，。、；：！？）》」』】”’…]+/gu
+
+/** Good places to break a word that is longer than a line, such as a path or an address. */
+const SEPARATORS = '\\/,;=&|'
+
+/**
+ * Characters that are invisible, or that change the order of the others. With them, a
+ * command could look like a different one.
+ */
+const HIDDEN = /(?!\n)[\p{C}\p{Zl}\p{Zp}]|(?![ \u3000])\p{Zs}|[\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFE00-\uFE0F\uFFA0\u{E0100}-\u{E01EF}]/gu
+
+function reveal(text) {
+  return text.replace(/\r\n/g, '\n').replace(/\t/g, '    ')
+    .replace(HIDDEN, (char) => `[U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`)
+}
+
+function widthOf(text) {
+  let width = 0
+  for (const char of text) width += WIDTHS.find(([, chars]) => chars.test(char))?.[0] ?? OTHER_WIDTH
+  return width
+}
+
+/** Split a word that is longer than a line into pieces, behind a separator where possible. */
+function splitWord(word) {
+  const pieces = []
+  let rest = [...word]
+  while (widthOf(rest) > PROMPT_WIDTH) {
+    let end = 1
+    while (widthOf(rest.slice(0, end + 1)) <= PROMPT_WIDTH) end += 1
+    const separator = rest.slice(0, end).findLastIndex((char) => SEPARATORS.includes(char)) + 1
+    if (separator > end / 2) end = separator
+    pieces.push(rest.slice(0, end).join(''))
+    rest = rest.slice(end)
+  }
+  return [...pieces, rest.join('')]
+}
+
+/** Break a text into lines that fit into the pet's window. */
+function wrap(text) {
+  return text.split('\n').flatMap((paragraph) => {
+    const lines = ['']
+    for (const token of paragraph.match(TOKENS) ?? []) {
+      for (const piece of splitWord(token)) {
+        if (widthOf(lines.at(-1) + piece.trimEnd()) <= PROMPT_WIDTH) lines[lines.length - 1] += piece
+        else lines.push(piece.trimStart())
+      }
+    }
+    return lines.map((line) => line.trimEnd())
+  })
+}
+
+/** The files that a patch names; the lines in between are their new content. */
+function patchedFiles(patch) {
+  if (typeof patch !== 'string') return ''
+  return patch.split(/\r?\n/)
+    .filter((line) => line.includes('***') && !/^\*\*\* (?:Begin Patch|End Patch|End of File)$/.test(line))
+    .map((line) => line.replace(/^\*\*\* /, ''))
+    .join('\n')
+}
+
+/** The part of a known tool's arguments that a person needs to see before they allow it. */
+function subjectOf(name, args) {
+  switch (name) {
+    case 'bash':
+    case 'pwsh':
+      return args.command
+    case 'run_code':
+      return args.code
+    case 'edit':
+    case 'read':
+    case 'read_image':
+    case 'write':
+      return args.file_path
+    case 'apply_patch':
+      return patchedFiles(args.input)
+    default:
+      return undefined
+  }
+}
+
+/** The arguments of a committed call: JSON text, or the value itself for a call of a program. */
+function argumentsOf(call) {
+  if (typeof call.arguments !== 'string') return call.arguments
+  try {
+    return call.arguments === '' ? {} : JSON.parse(call.arguments)
+  } catch {
+    return call.arguments
+  }
+}
+
+/** Describe a call by its command, program or files, and that of any other tool by all its arguments. */
+function describeCall(name, args) {
+  if (typeof args === 'string') return args
+  if (typeof args !== 'object' || args === null) return JSON.stringify(args) ?? ''
+  const subject = subjectOf(name, args)
+  if (typeof subject === 'string' && subject.trim() !== '') return subject
+  // Quotes keep a value with line breaks from looking like several arguments.
+  const plain = (value) => (typeof value === 'string' && !/[\r\n]/.test(value) ? value : JSON.stringify(value))
+  return Object.entries(args).map(([key, value]) => `${plain(key)}: ${plain(value)}`).join('\n')
+}
+
+/**
+ * Put together what the pet shows: all of `facts`, and as much of the reason as fits.
+ * Returns `undefined` if the facts are too long.
+ */
+function promptDetails(facts, reason) {
+  // More characters than this cannot fit, however narrow they are.
+  const most = PROMPT_LINES * PROMPT_WIDTH / 6
+  const what = facts.map((fact) => reveal(fact).trim()).filter((fact) => fact !== '').join('\n')
+  if (what.length > most) return undefined
+  const shown = what === '' ? [] : wrap(what)
+  const why = clip(reveal(reason), most)
+  if (why === '') return shown.length > PROMPT_LINES ? undefined : shown.join('\n')
+  if (shown.length >= PROMPT_LINES) return undefined
+  // An empty line sets the reason apart, if there is room for it.
+  if (shown.length > 0 && shown.length < PROMPT_LINES - 2) shown.push('')
+  const lines = [...shown, ...wrap(why)]
+  if (lines.length > PROMPT_LINES) {
+    lines.length = PROMPT_LINES
+    let last = lines.pop()
+    while (widthOf(`${last}…`) > PROMPT_WIDTH) last = last.slice(0, -1)
+    lines.push(`${last.trimEnd()}…`)
+  }
+  return lines.join('\n')
 }
 
 /** One-shot abortable delay; resolves `false` when the signal fires first. */
@@ -649,10 +799,48 @@ export function apply(ctx, config) {
     })
   }
 
+  // --- Open tool calls ------------------------------------------------------
+
+  /**
+   * Calls that have started and not settled, by session and call id: an approval names its
+   * call only by the id. The committed arguments are exactly what the Harness runs.
+   */
+  const openCalls = new Map()
+  ctx.effect(() => () => openCalls.clear(), 'dsh-atpet: drop open calls')
+
+  function trackCalls(session, event) {
+    const id = session?.header?.id
+    const data = event?.data
+    const calls = openCalls.get(id) ?? new Map()
+    // Two open calls with the same id cannot be told apart, so neither is shown.
+    const open = (callId) => openCalls.set(id, calls.set(callId, calls.has(callId) ? undefined : data))
+    switch (event?.type) {
+      case 'tool/call':
+        open(data?.callId)
+        break
+      case 'tool/result':
+        calls.delete(data?.message?.toolCallId)
+        break
+      // The calls that a program (`run_code`) makes.
+      case 'tool/ptc-dispatch-start':
+        open(data?.subCallId)
+        break
+      case 'tool/ptc-dispatch':
+        calls.delete(data?.subCallId)
+        break
+      case 'turn/end':
+        openCalls.delete(id)
+        break
+      default:
+        break
+    }
+  }
+
   // --- Activity mirroring ---------------------------------------------------
 
   ctx.on('session/event', (session, event) => {
     if (lifetime.signal.aborted) return
+    trackCalls(session, event)
     const turn = Number.isSafeInteger(event?.data?.turn) ? event.data.turn : undefined
     switch (event?.type) {
       case 'turn/start':
@@ -698,6 +886,7 @@ export function apply(ctx, config) {
     report(session, 'session_end', '', { sessionEnd: true })
     const id = describeSession(session).id
     if (id !== '') runStates.delete(id)
+    openCalls.delete(id)
   })
 
   // --- Approval and question relay -----------------------------------------
@@ -770,18 +959,56 @@ export function apply(ctx, config) {
     return done
   }
 
+  /** The folder in which a call runs, or `''` if the Harness does not tell. */
+  function folderOf(session, workdir) {
+    try {
+      const directories = ctx.get('workingDirectory')
+      // Since dsh 0.3 a session can work on another computer.
+      const host = directories.host?.(session)
+      return host === undefined ? resolve(directories.get(session), workdir) : `${workdir || host.cwd} (${host.id})`
+    } catch {
+      return workdir
+    }
+  }
+
+  /** What the pet shows for an approval, or `undefined` if it cannot show the call in full. */
+  function describeApproval(request, sessionId, toolName) {
+    const reason = pickLocalized(request.displayReason) || asString(request.reason, '')
+    // Another plugin may ask without a call; its reason is then all there is.
+    if (request.callId === undefined) return promptDetails([], reason)
+    const call = openCalls.get(sessionId)?.get(request.callId)
+    if (call?.name !== toolName) return undefined
+    const args = argumentsOf(call)
+    const isShell = toolName === 'bash' || toolName === 'pwsh'
+    const folder = folderOf(request.agent.session, isShell ? asString(args?.workdir, '') : '')
+    return promptDetails([
+      describeCall(toolName, args),
+      folder === '' ? '' : pickLocalized({ en: `Working folder: ${folder}`, zh: `工作目录：${folder}` }),
+    ], reason)
+  }
+
   ctx.on('approval/request', async (request, next) => {
     if (!settings.bridgeApprovals) return next()
     const sessionId = typeof request?.agent?.id === 'string' ? request.agent.id : ''
     if (sessionId === '') return next()
     const toolName = asString(request.toolName, 'tool')
-    const description = pickLocalized(request.displayReason) || asString(request.reason, '')
+    const description = describeApproval(request, sessionId, toolName)
+    if (description === undefined) {
+      // The Harness shows the whole call. Until the user decides there, the pet says so.
+      report(request.agent.session, 'permission_requested', pickLocalized({
+        en: 'This request cannot be shown here in full. Please decide in DeepSeek Harness.',
+        zh: '此请求无法在这里完整显示，请在 DeepSeek Harness 中确认。',
+      }))
+      const outcome = await next()
+      if (outcome === 'allowed-once') report(request.agent.session, 'permission_approved', '')
+      return outcome
+    }
     const done = await askPet('permission', {
       sessionId,
       agentApp: settings.agentApp,
       toolName,
       title: `${settings.agentApp} · ${toolName}`,
-      description: clip(description, 2000),
+      description,
     }, settings.approvalTimeoutMs, request.signal)
     if (done === undefined) return next()
     if (done.outcome === 'settled') {
